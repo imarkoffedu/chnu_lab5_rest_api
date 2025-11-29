@@ -1,0 +1,75 @@
+### Create a doctor user
+POST http://localhost:8090/users
+Content-Type: application/json
+
+{
+  "name": "Dr. Alice",
+  "surname": "Smith",
+  "birthDate": "1980-05-12T00:00:00Z",
+  "role": 0
+}
+
+### Create a patient user
+POST http://localhost:8090/users
+Content-Type: application/json
+
+{
+  "name": "Bob",
+  "surname": "Johnson",
+  "birthDate": "1995-10-20T00:00:00Z",
+  "role": 1
+}
+
+### List all users
+GET http://localhost:8090/users
+
+
+### Get a single user
+GET http://localhost:8090/users/1
+
+### Update a user (replace 1)
+PUT http://localhost:8090/users/1
+Content-Type: application/json
+
+{
+  "name": "Bob",
+  "surname": "Johnson",
+  "birthDate": "1995-10-20T00:00:00Z",
+  "role": 1
+}
+
+### Delete a user
+DELETE http://localhost:8090/users/2
+
+### Create a psychological test
+POST http://localhost:8090/tests
+Content-Type: application/json
+
+{
+  "name": "Depression Screen",
+  "description": "Short depression screening",
+  "questionsCount": 9
+}
+
+### List tests
+GET http://localhost:8090/tests
+
+### Assign a test from doctor to patient
+POST http://localhost:8090/assigned
+Content-Type: application/json
+
+{
+  "assignedByDoctorId": 1,
+  "assignedToPatientId": 2,
+  "testId": 1
+}
+
+### List assigned tests
+GET http://localhost:8090/assigned
+
+### Get single assigned test
+GET http://localhost:8090/assigned/1
+
+### Delete assigned test
+DELETE http://localhost:8090/assigned/1
+
