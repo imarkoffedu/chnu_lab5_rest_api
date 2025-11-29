@@ -20,9 +20,17 @@ func main() {
 	mux.HandleFunc("/assigned/", handleAssigned)
 	mux.HandleFunc("/assigned", handleAssigned)
 
+	apiKey := os.Getenv("API_KEY")
+	if apiKey == "" {
+		apiKey = "secret"
+	}
+
+	// Wrap mux with middlewares: auth then logging (logging outer to capture auth failures as well)
+	handler := LoggingMiddleware(AuthMiddleware(apiKey)(mux))
+
 	srv := &http.Server{
 		Addr:         ":8090",
-		Handler:      mux,
+		Handler:      handler,
 		ReadTimeout:  15 * time.Second,
 		WriteTimeout: 15 * time.Second,
 		IdleTimeout:  60 * time.Second,

@@ -21,7 +21,14 @@ func handleUsers(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		if idStr == "" || idStr == "/users" {
-			jsonResponse(w, http.StatusOK, usersStore.list())
+			// parse query params for filtering
+			filters, err := gatherFilters(r.URL.Query())
+			if err != nil {
+				http.Error(w, "invalid query parameter", http.StatusBadRequest)
+				return
+			}
+			res := usersStore.Filter(filters)
+			jsonResponse(w, http.StatusOK, res)
 			return
 		}
 		id, err := parseID(idStr)
@@ -89,7 +96,13 @@ func handleTests(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		if idStr == "" || idStr == "/tests" {
-			jsonResponse(w, http.StatusOK, testsStore.list())
+			filters, err := gatherFilters(r.URL.Query())
+			if err != nil {
+				http.Error(w, "invalid query parameter", http.StatusBadRequest)
+				return
+			}
+			res := testsStore.Filter(filters)
+			jsonResponse(w, http.StatusOK, res)
 			return
 		}
 		id, err := parseID(idStr)
@@ -156,7 +169,13 @@ func handleAssigned(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		if idStr == "" || idStr == "/assigned" {
-			jsonResponse(w, http.StatusOK, assignStore.list())
+			filters, err := gatherFilters(r.URL.Query())
+			if err != nil {
+				http.Error(w, "invalid query parameter", http.StatusBadRequest)
+				return
+			}
+			res := assignStore.Filter(filters)
+			jsonResponse(w, http.StatusOK, res)
 			return
 		}
 		id, err := parseID(idStr)

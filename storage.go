@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 )
 
@@ -104,6 +105,57 @@ func (s *fileStore[T]) list() []T {
 		arr = append(arr, v)
 	}
 	return arr
+}
+
+// Filter returns items matching all provided filters. Filters map keys should match JSON field names (e.g. "name", "id").
+// Comparison semantics: string fields are matched case-insensitively for exact equality; numeric fields (decoded as float64) are compared by integer value string.
+func (s *fileStore[T]) Filter(filters map[string]string) []T {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(filters) == 0 {
+		arr := make([]T, 0, len(s.items))
+		for _, v := range s.items {
+			arr = append(arr, v)
+		}
+		return arr
+	}
+	res := make([]T, 0)
+	for _, v := range s.items {
+		m, err := toMap(v)
+		if err != nil {
+			continue
+		}
+		matched := true
+		for fk, fv := range filters {
+			val, ok := m[fk]
+			if !ok {
+				matched = false
+				break
+			}
+			switch tv := val.(type) {
+			case float64:
+				// compare as integer string (common for JSON numbers representing IDs)
+				if fmt.Sprintf("%v", int(tv)) != fv {
+					matched = false
+				}
+			case string:
+				if !strings.EqualFold(tv, fv) {
+					matched = false
+				}
+			default:
+				if fmt.Sprintf("%v", tv) != fv {
+					matched = false
+				}
+			}
+			if !matched {
+				break
+			}
+		}
+		if matched {
+			res = append(res, v)
+		}
+	}
+	return res
 }
 
 func (s *fileStore[T]) get(id int) (T, bool) {

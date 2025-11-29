@@ -1,5 +1,6 @@
 ### Create a doctor user
 POST http://localhost:8090/users
+X-API-Key: secret
 Content-Type: application/json
 
 {
@@ -21,8 +22,8 @@ Content-Type: application/json
 }
 
 ### List all users
-GET http://localhost:8090/users
-
+GET http://localhost:8090/users?surname=Smith
+X-API-Key: secret
 
 ### Get a single user
 GET http://localhost:8090/users/1
