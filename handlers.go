@@ -2,9 +2,18 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"time"
 )
+
+type Handler struct {
+	storage *Storage
+}
+
+func NewHandler(storage *Storage) *Handler {
+	return &Handler{storage: storage}
+}
 
 func jsonResponse(w http.ResponseWriter, code int, v interface{}) {
 	w.Header().Set("Content-Type", "application/json")
@@ -12,23 +21,28 @@ func jsonResponse(w http.ResponseWriter, code int, v interface{}) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-func handleUsers(w http.ResponseWriter, r *http.Request) {
+func (h *Handler) Users(w http.ResponseWriter, r *http.Request) {
 	idStr := ""
 	if len(r.URL.Path) > len("/users/") {
 		idStr = r.URL.Path[len("/users/"):]
 	}
 
+	ctx := r.Context()
+
 	switch r.Method {
 	case http.MethodGet:
 		if idStr == "" || idStr == "/users" {
-			// parse query params for filtering
 			filters, err := gatherFilters(r.URL.Query())
 			if err != nil {
 				http.Error(w, "invalid query parameter", http.StatusBadRequest)
 				return
 			}
-			res := usersStore.Filter(filters)
-			jsonResponse(w, http.StatusOK, res)
+			users, err := h.storage.ListUsers(ctx, filters)
+			if err != nil {
+				http.Error(w, "failed to fetch", http.StatusInternalServerError)
+				return
+			}
+			jsonResponse(w, http.StatusOK, users)
 			return
 		}
 		id, err := parseID(idStr)
@@ -36,11 +50,16 @@ func handleUsers(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "invalid id", http.StatusBadRequest)
 			return
 		}
-		if u, ok := usersStore.get(id); ok {
-			jsonResponse(w, http.StatusOK, u)
+		user, err := h.storage.GetUser(ctx, id)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				http.NotFound(w, r)
+				return
+			}
+			http.Error(w, "failed to fetch", http.StatusInternalServerError)
 			return
 		}
-		http.NotFound(w, r)
+		jsonResponse(w, http.StatusOK, user)
 	case http.MethodPost:
 		var u User
 		if err := json.NewDecoder(r.Body).Decode(&u); err != nil {
@@ -48,12 +67,12 @@ func handleUsers(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		u.RegisteredAt = time.Now()
-		nu, _, err := usersStore.create(u)
+		user, err := h.storage.CreateUser(ctx, u)
 		if err != nil {
 			http.Error(w, "failed to create", http.StatusInternalServerError)
 			return
 		}
-		jsonResponse(w, http.StatusCreated, nu)
+		jsonResponse(w, http.StatusCreated, user)
 	case http.MethodPut:
 		id, err := parseID(idStr)
 		if err != nil {
@@ -65,33 +84,43 @@ func handleUsers(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
 		}
-		u2, err := usersStore.update(id, u)
+		updated, err := h.storage.UpdateUser(ctx, id, u)
 		if err != nil {
-			http.Error(w, "not found", http.StatusNotFound)
+			if errors.Is(err, ErrNotFound) {
+				http.NotFound(w, r)
+				return
+			}
+			http.Error(w, "failed to update", http.StatusInternalServerError)
 			return
 		}
-		jsonResponse(w, http.StatusOK, u2)
+		jsonResponse(w, http.StatusOK, updated)
 	case http.MethodDelete:
 		id, err := parseID(idStr)
 		if err != nil {
 			http.Error(w, "invalid id", http.StatusBadRequest)
 			return
 		}
-		if usersStore.delete(id) {
-			w.WriteHeader(http.StatusNoContent)
+		if err := h.storage.DeleteUser(ctx, id); err != nil {
+			if errors.Is(err, ErrNotFound) {
+				http.NotFound(w, r)
+				return
+			}
+			http.Error(w, "failed to delete", http.StatusInternalServerError)
 			return
 		}
-		http.NotFound(w, r)
+		w.WriteHeader(http.StatusNoContent)
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
 	}
 }
 
-func handleTests(w http.ResponseWriter, r *http.Request) {
+func (h *Handler) Tests(w http.ResponseWriter, r *http.Request) {
 	idStr := ""
 	if len(r.URL.Path) > len("/tests/") {
 		idStr = r.URL.Path[len("/tests/"):]
 	}
+
+	ctx := r.Context()
 
 	switch r.Method {
 	case http.MethodGet:
@@ -101,8 +130,12 @@ func handleTests(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "invalid query parameter", http.StatusBadRequest)
 				return
 			}
-			res := testsStore.Filter(filters)
-			jsonResponse(w, http.StatusOK, res)
+			tests, err := h.storage.ListTests(ctx, filters)
+			if err != nil {
+				http.Error(w, "failed to fetch", http.StatusInternalServerError)
+				return
+			}
+			jsonResponse(w, http.StatusOK, tests)
 			return
 		}
 		id, err := parseID(idStr)
@@ -110,23 +143,28 @@ func handleTests(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "invalid id", http.StatusBadRequest)
 			return
 		}
-		if t, ok := testsStore.get(id); ok {
-			jsonResponse(w, http.StatusOK, t)
+		test, err := h.storage.GetTest(ctx, id)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				http.NotFound(w, r)
+				return
+			}
+			http.Error(w, "failed to fetch", http.StatusInternalServerError)
 			return
 		}
-		http.NotFound(w, r)
+		jsonResponse(w, http.StatusOK, test)
 	case http.MethodPost:
 		var t PsyTest
 		if err := json.NewDecoder(r.Body).Decode(&t); err != nil {
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
 		}
-		nu, _, err := testsStore.create(t)
+		created, err := h.storage.CreateTest(ctx, t)
 		if err != nil {
 			http.Error(w, "failed to create", http.StatusInternalServerError)
 			return
 		}
-		jsonResponse(w, http.StatusCreated, nu)
+		jsonResponse(w, http.StatusCreated, created)
 	case http.MethodPut:
 		id, err := parseID(idStr)
 		if err != nil {
@@ -138,33 +176,43 @@ func handleTests(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
 		}
-		t2, err := testsStore.update(id, t)
+		updated, err := h.storage.UpdateTest(ctx, id, t)
 		if err != nil {
-			http.Error(w, "not found", http.StatusNotFound)
+			if errors.Is(err, ErrNotFound) {
+				http.NotFound(w, r)
+				return
+			}
+			http.Error(w, "failed to update", http.StatusInternalServerError)
 			return
 		}
-		jsonResponse(w, http.StatusOK, t2)
+		jsonResponse(w, http.StatusOK, updated)
 	case http.MethodDelete:
 		id, err := parseID(idStr)
 		if err != nil {
 			http.Error(w, "invalid id", http.StatusBadRequest)
 			return
 		}
-		if testsStore.delete(id) {
-			w.WriteHeader(http.StatusNoContent)
+		if err := h.storage.DeleteTest(ctx, id); err != nil {
+			if errors.Is(err, ErrNotFound) {
+				http.NotFound(w, r)
+				return
+			}
+			http.Error(w, "failed to delete", http.StatusInternalServerError)
 			return
 		}
-		http.NotFound(w, r)
+		w.WriteHeader(http.StatusNoContent)
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
 	}
 }
 
-func handleAssigned(w http.ResponseWriter, r *http.Request) {
+func (h *Handler) Assigned(w http.ResponseWriter, r *http.Request) {
 	idStr := ""
 	if len(r.URL.Path) > len("/assigned/") {
 		idStr = r.URL.Path[len("/assigned/"):]
 	}
+
+	ctx := r.Context()
 
 	switch r.Method {
 	case http.MethodGet:
@@ -174,8 +222,12 @@ func handleAssigned(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "invalid query parameter", http.StatusBadRequest)
 				return
 			}
-			res := assignStore.Filter(filters)
-			jsonResponse(w, http.StatusOK, res)
+			assigned, err := h.storage.ListAssignedTests(ctx, filters)
+			if err != nil {
+				http.Error(w, "failed to fetch", http.StatusInternalServerError)
+				return
+			}
+			jsonResponse(w, http.StatusOK, assigned)
 			return
 		}
 		id, err := parseID(idStr)
@@ -183,37 +235,33 @@ func handleAssigned(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "invalid id", http.StatusBadRequest)
 			return
 		}
-		if a, ok := assignStore.get(id); ok {
-			jsonResponse(w, http.StatusOK, a)
+		a, err := h.storage.GetAssignedTest(ctx, id)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				http.NotFound(w, r)
+				return
+			}
+			http.Error(w, "failed to fetch", http.StatusInternalServerError)
 			return
 		}
-		http.NotFound(w, r)
+		jsonResponse(w, http.StatusOK, a)
 	case http.MethodPost:
 		var a AssignedTest
 		if err := json.NewDecoder(r.Body).Decode(&a); err != nil {
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
 		}
-		// Validate IDs exist
-		if _, ok := usersStore.get(a.AssignedByDoctorID); !ok {
-			http.Error(w, "doctor not found", http.StatusBadRequest)
-			return
-		}
-		if _, ok := usersStore.get(a.AssignedToPatientID); !ok {
-			http.Error(w, "patient not found", http.StatusBadRequest)
-			return
-		}
-		if _, ok := testsStore.get(a.TestID); !ok {
-			http.Error(w, "test not found", http.StatusBadRequest)
-			return
-		}
 		a.AssignedAt = time.Now()
-		na, _, err := assignStore.create(a)
+		created, err := h.storage.CreateAssignedTest(ctx, a)
 		if err != nil {
+			if errors.Is(err, ErrForeignKey) {
+				http.Error(w, "related entity not found", http.StatusBadRequest)
+				return
+			}
 			http.Error(w, "failed to create", http.StatusInternalServerError)
 			return
 		}
-		jsonResponse(w, http.StatusCreated, na)
+		jsonResponse(w, http.StatusCreated, created)
 	case http.MethodPut:
 		id, err := parseID(idStr)
 		if err != nil {
@@ -225,22 +273,35 @@ func handleAssigned(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
 		}
-		if _, err := assignStore.update(id, a); err != nil {
-			http.Error(w, "not found", http.StatusNotFound)
+		updated, err := h.storage.UpdateAssignedTest(ctx, id, a)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				http.NotFound(w, r)
+				return
+			}
+			if errors.Is(err, ErrForeignKey) {
+				http.Error(w, "related entity not found", http.StatusBadRequest)
+				return
+			}
+			http.Error(w, "failed to update", http.StatusInternalServerError)
 			return
 		}
-		jsonResponse(w, http.StatusOK, a)
+		jsonResponse(w, http.StatusOK, updated)
 	case http.MethodDelete:
 		id, err := parseID(idStr)
 		if err != nil {
 			http.Error(w, "invalid id", http.StatusBadRequest)
 			return
 		}
-		if assignStore.delete(id) {
-			w.WriteHeader(http.StatusNoContent)
+		if err := h.storage.DeleteAssignedTest(ctx, id); err != nil {
+			if errors.Is(err, ErrNotFound) {
+				http.NotFound(w, r)
+				return
+			}
+			http.Error(w, "failed to delete", http.StatusInternalServerError)
 			return
 		}
-		http.NotFound(w, r)
+		w.WriteHeader(http.StatusNoContent)
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
 	}

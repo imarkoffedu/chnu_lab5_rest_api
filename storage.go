@@ -1,246 +1,439 @@
 package main
 
 import (
-	"encoding/json"
+	"context"
 	"errors"
 	"fmt"
-	"io"
-	"log"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-const dataDir = "data"
-
-// In-memory stores with mutex protection. Persisted as JSON files under dataDir.
 var (
-	usersStore  = newStore[User]("users.json")
-	testsStore  = newStore[PsyTest]("tests.json")
-	assignStore = newStore[AssignedTest]("assigned_tests.json")
+	ErrNotFound   = errors.New("not found")
+	ErrForeignKey = errors.New("foreign key violation")
 )
 
-// Generic file-backed store
-type fileStore[T any] struct {
-	path   string
-	mu     sync.Mutex
-	lastID int
-	items  map[int]T
+type Storage struct {
+	pool *pgxpool.Pool
 }
 
-func newStore[T any](file string) *fileStore[T] {
-	p := filepath.Join(dataDir, file)
-	fs := &fileStore[T]{path: p, items: make(map[int]T)}
-	// ensure data dir exists
-	_ = os.MkdirAll(dataDir, 0755)
-	fs.load()
-	return fs
-}
-
-func (s *fileStore[T]) load() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, err := os.Open(s.path)
+func NewStorage(ctx context.Context, connString string) (*Storage, error) {
+	cfg, err := pgxpool.ParseConfig(connString)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return
-		}
-		log.Printf("failed to open %s: %v", s.path, err)
-		return
+		return nil, fmt.Errorf("parse db config: %w", err)
 	}
-	defer func() { _ = f.Close() }()
-	var arr []T
-	dec := json.NewDecoder(f)
-	if err := dec.Decode(&arr); err != nil && err != io.EOF {
-		log.Printf("failed to decode %s: %v", s.path, err)
-		return
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		return nil, fmt.Errorf("connect db: %w", err)
 	}
-	for _, v := range arr {
-		m, err := toMap(v)
-		if err != nil {
-			continue
-		}
-		if idRaw, ok := m["id"]; ok {
-			if idf, ok := idRaw.(float64); ok {
-				id := int(idf)
-				s.items[id] = v
-				if id > s.lastID {
-					s.lastID = id
-				}
-			}
-		}
+	s := &Storage{pool: pool}
+	if err := s.runMigrations(ctx); err != nil {
+		pool.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Storage) Close() {
+	if s.pool != nil {
+		s.pool.Close()
 	}
 }
 
-// saveLocked writes the store contents to disk. It assumes s.mu is already held by the caller.
-func (s *fileStore[T]) saveLocked() error {
-	arr := make([]T, 0, len(s.items))
-	for _, v := range s.items {
-		arr = append(arr, v)
+func (s *Storage) runMigrations(ctx context.Context) error {
+	statements := []string{
+		`CREATE TABLE IF NOT EXISTS users (
+		 id SERIAL PRIMARY KEY,
+		 name TEXT NOT NULL,
+		 surname TEXT NOT NULL,
+		 birth_date TIMESTAMPTZ,
+		 role INT NOT NULL,
+		 registered_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`,
+		`CREATE TABLE IF NOT EXISTS psy_tests (
+		 id SERIAL PRIMARY KEY,
+		 name TEXT NOT NULL,
+		 description TEXT,
+		 questions_count INT NOT NULL DEFAULT 0
+		)`,
+		`CREATE TABLE IF NOT EXISTS assigned_tests (
+		 id SERIAL PRIMARY KEY,
+		 assigned_by_doctor_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		 assigned_to_patient_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		 test_id INT NOT NULL REFERENCES psy_tests(id) ON DELETE CASCADE,
+		 assigned_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_assigned_tests_doctor ON assigned_tests(assigned_by_doctor_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_assigned_tests_patient ON assigned_tests(assigned_to_patient_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_assigned_tests_test ON assigned_tests(test_id)`,
 	}
-	f, err := os.Create(s.path)
+	for _, stmt := range statements {
+		if _, err := s.pool.Exec(ctx, stmt); err != nil {
+			return fmt.Errorf("run migration: %w", err)
+		}
+	}
+	return nil
+}
+
+func (s *Storage) ListUsers(ctx context.Context, filters map[string]string) ([]User, error) {
+	query := `SELECT id, name, surname, birth_date, role, registered_at FROM users`
+	clauses, args := buildUserClauses(filters)
+	if len(clauses) > 0 {
+		query += " WHERE " + strings.Join(clauses, " AND ")
+	}
+	query += " ORDER BY id"
+	rows, err := s.pool.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var users []User
+	for rows.Next() {
+		var u User
+		if err := rows.Scan(&u.ID, &u.Name, &u.Surname, &u.BirthDate, &u.Role, &u.RegisteredAt); err != nil {
+			return nil, err
+		}
+		users = append(users, u)
+	}
+	return users, rows.Err()
+}
+
+func (s *Storage) GetUser(ctx context.Context, id int) (User, error) {
+	var u User
+	err := s.pool.QueryRow(ctx, `SELECT id, name, surname, birth_date, role, registered_at FROM users WHERE id=$1`, id).
+		Scan(&u.ID, &u.Name, &u.Surname, &u.BirthDate, &u.Role, &u.RegisteredAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return User{}, ErrNotFound
+		}
+		return User{}, err
+	}
+	return u, nil
+}
+
+func (s *Storage) CreateUser(ctx context.Context, u User) (User, error) {
+	if u.RegisteredAt.IsZero() {
+		u.RegisteredAt = time.Now().UTC()
+	}
+	err := s.pool.QueryRow(ctx,
+		`INSERT INTO users (name, surname, birth_date, role, registered_at)
+		 VALUES ($1, $2, $3, $4, $5)
+		 RETURNING id, name, surname, birth_date, role, registered_at`,
+		u.Name, u.Surname, u.BirthDate, u.Role, u.RegisteredAt,
+	).Scan(&u.ID, &u.Name, &u.Surname, &u.BirthDate, &u.Role, &u.RegisteredAt)
+	if err != nil {
+		return User{}, err
+	}
+	return u, nil
+}
+
+func (s *Storage) UpdateUser(ctx context.Context, id int, u User) (User, error) {
+	if u.RegisteredAt.IsZero() {
+		current, err := s.GetUser(ctx, id)
+		if err != nil {
+			return User{}, err
+		}
+		u.RegisteredAt = current.RegisteredAt
+	}
+	row := s.pool.QueryRow(ctx,
+		`UPDATE users
+			SET name=$1,
+				surname=$2,
+				birth_date=$3,
+				role=$4,
+				registered_at=$5
+		  WHERE id=$6
+		RETURNING id, name, surname, birth_date, role, registered_at`,
+		u.Name, u.Surname, u.BirthDate, u.Role, u.RegisteredAt, id,
+	)
+	var updated User
+	if err := row.Scan(&updated.ID, &updated.Name, &updated.Surname, &updated.BirthDate, &updated.Role, &updated.RegisteredAt); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return User{}, ErrNotFound
+		}
+		return User{}, err
+	}
+	return updated, nil
+}
+
+func (s *Storage) DeleteUser(ctx context.Context, id int) error {
+	res, err := s.pool.Exec(ctx, `DELETE FROM users WHERE id=$1`, id)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = f.Close() }()
-	enc := json.NewEncoder(f)
-	enc.SetIndent("", "  ")
-	return enc.Encode(arr)
-}
-
-// save acquires the mutex and then delegates to saveLocked.
-func (s *fileStore[T]) save() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.saveLocked()
-}
-
-func (s *fileStore[T]) list() []T {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	arr := make([]T, 0, len(s.items))
-	for _, v := range s.items {
-		arr = append(arr, v)
+	if res.RowsAffected() == 0 {
+		return ErrNotFound
 	}
-	return arr
+	return nil
 }
 
-// Filter returns items matching all provided filters. Filters map keys should match JSON field names (e.g. "name", "id").
-// Comparison semantics: string fields are matched case-insensitively for exact equality; numeric fields (decoded as float64) are compared by integer value string.
-func (s *fileStore[T]) Filter(filters map[string]string) []T {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if len(filters) == 0 {
-		arr := make([]T, 0, len(s.items))
-		for _, v := range s.items {
-			arr = append(arr, v)
+func (s *Storage) ListTests(ctx context.Context, filters map[string]string) ([]PsyTest, error) {
+	query := `SELECT id, name, description, questions_count FROM psy_tests`
+	clauses, args := buildTestClauses(filters)
+	if len(clauses) > 0 {
+		query += " WHERE " + strings.Join(clauses, " AND ")
+	}
+	query += " ORDER BY id"
+	rows, err := s.pool.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var tests []PsyTest
+	for rows.Next() {
+		var t PsyTest
+		if err := rows.Scan(&t.ID, &t.Name, &t.Description, &t.QuestionsCount); err != nil {
+			return nil, err
 		}
-		return arr
+		tests = append(tests, t)
 	}
-	res := make([]T, 0)
-	for _, v := range s.items {
-		m, err := toMap(v)
+	return tests, rows.Err()
+}
+
+func (s *Storage) GetTest(ctx context.Context, id int) (PsyTest, error) {
+	var t PsyTest
+	err := s.pool.QueryRow(ctx, `SELECT id, name, description, questions_count FROM psy_tests WHERE id=$1`, id).
+		Scan(&t.ID, &t.Name, &t.Description, &t.QuestionsCount)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return PsyTest{}, ErrNotFound
+		}
+		return PsyTest{}, err
+	}
+	return t, nil
+}
+
+func (s *Storage) CreateTest(ctx context.Context, t PsyTest) (PsyTest, error) {
+	err := s.pool.QueryRow(ctx,
+		`INSERT INTO psy_tests (name, description, questions_count)
+		 VALUES ($1, $2, $3)
+		 RETURNING id, name, description, questions_count`,
+		t.Name, t.Description, t.QuestionsCount,
+	).Scan(&t.ID, &t.Name, &t.Description, &t.QuestionsCount)
+	if err != nil {
+		return PsyTest{}, err
+	}
+	return t, nil
+}
+
+func (s *Storage) UpdateTest(ctx context.Context, id int, t PsyTest) (PsyTest, error) {
+	row := s.pool.QueryRow(ctx,
+		`UPDATE psy_tests
+			SET name=$1,
+				description=$2,
+				questions_count=$3
+		  WHERE id=$4
+		RETURNING id, name, description, questions_count`,
+		t.Name, t.Description, t.QuestionsCount, id,
+	)
+	var updated PsyTest
+	if err := row.Scan(&updated.ID, &updated.Name, &updated.Description, &updated.QuestionsCount); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return PsyTest{}, ErrNotFound
+		}
+		return PsyTest{}, err
+	}
+	return updated, nil
+}
+
+func (s *Storage) DeleteTest(ctx context.Context, id int) error {
+	res, err := s.pool.Exec(ctx, `DELETE FROM psy_tests WHERE id=$1`, id)
+	if err != nil {
+		return err
+	}
+	if res.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Storage) ListAssignedTests(ctx context.Context, filters map[string]string) ([]AssignedTest, error) {
+	query := `SELECT id, assigned_by_doctor_id, assigned_to_patient_id, test_id, assigned_at FROM assigned_tests`
+	clauses, args := buildAssignedClauses(filters)
+	if len(clauses) > 0 {
+		query += " WHERE " + strings.Join(clauses, " AND ")
+	}
+	query += " ORDER BY id"
+	rows, err := s.pool.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var assigned []AssignedTest
+	for rows.Next() {
+		var a AssignedTest
+		if err := rows.Scan(&a.ID, &a.AssignedByDoctorID, &a.AssignedToPatientID, &a.TestID, &a.AssignedAt); err != nil {
+			return nil, err
+		}
+		assigned = append(assigned, a)
+	}
+	return assigned, rows.Err()
+}
+
+func (s *Storage) GetAssignedTest(ctx context.Context, id int) (AssignedTest, error) {
+	var a AssignedTest
+	err := s.pool.QueryRow(ctx,
+		`SELECT id, assigned_by_doctor_id, assigned_to_patient_id, test_id, assigned_at
+		   FROM assigned_tests WHERE id=$1`, id,
+	).Scan(&a.ID, &a.AssignedByDoctorID, &a.AssignedToPatientID, &a.TestID, &a.AssignedAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return AssignedTest{}, ErrNotFound
+		}
+		return AssignedTest{}, err
+	}
+	return a, nil
+}
+
+func (s *Storage) CreateAssignedTest(ctx context.Context, a AssignedTest) (AssignedTest, error) {
+	if a.AssignedAt.IsZero() {
+		a.AssignedAt = time.Now().UTC()
+	}
+	row := s.pool.QueryRow(ctx,
+		`INSERT INTO assigned_tests (assigned_by_doctor_id, assigned_to_patient_id, test_id, assigned_at)
+		 VALUES ($1, $2, $3, $4)
+		 RETURNING id, assigned_by_doctor_id, assigned_to_patient_id, test_id, assigned_at`,
+		a.AssignedByDoctorID, a.AssignedToPatientID, a.TestID, a.AssignedAt,
+	)
+	var created AssignedTest
+	if err := row.Scan(&created.ID, &created.AssignedByDoctorID, &created.AssignedToPatientID, &created.TestID, &created.AssignedAt); err != nil {
+		if isForeignKeyViolation(err) {
+			return AssignedTest{}, ErrForeignKey
+		}
+		return AssignedTest{}, err
+	}
+	return created, nil
+}
+
+func (s *Storage) UpdateAssignedTest(ctx context.Context, id int, a AssignedTest) (AssignedTest, error) {
+	if a.AssignedAt.IsZero() {
+		current, err := s.GetAssignedTest(ctx, id)
 		if err != nil {
-			continue
+			return AssignedTest{}, err
 		}
-		matched := true
-		for fk, fv := range filters {
-			val, ok := m[fk]
-			if !ok {
-				matched = false
-				break
-			}
-			switch tv := val.(type) {
-			case float64:
-				// compare as integer string (common for JSON numbers representing IDs)
-				if fmt.Sprintf("%v", int(tv)) != fv {
-					matched = false
-				}
-			case string:
-				if !strings.EqualFold(tv, fv) {
-					matched = false
-				}
-			default:
-				if fmt.Sprintf("%v", tv) != fv {
-					matched = false
-				}
-			}
-			if !matched {
-				break
-			}
+		a.AssignedAt = current.AssignedAt
+	}
+	row := s.pool.QueryRow(ctx,
+		`UPDATE assigned_tests
+			SET assigned_by_doctor_id=$1,
+				assigned_to_patient_id=$2,
+				test_id=$3,
+				assigned_at=$4
+		  WHERE id=$5
+		RETURNING id, assigned_by_doctor_id, assigned_to_patient_id, test_id, assigned_at`,
+		a.AssignedByDoctorID, a.AssignedToPatientID, a.TestID, a.AssignedAt, id,
+	)
+	var updated AssignedTest
+	if err := row.Scan(&updated.ID, &updated.AssignedByDoctorID, &updated.AssignedToPatientID, &updated.TestID, &updated.AssignedAt); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return AssignedTest{}, ErrNotFound
 		}
-		if matched {
-			res = append(res, v)
+		if isForeignKeyViolation(err) {
+			return AssignedTest{}, ErrForeignKey
+		}
+		return AssignedTest{}, err
+	}
+	return updated, nil
+}
+
+func (s *Storage) DeleteAssignedTest(ctx context.Context, id int) error {
+	res, err := s.pool.Exec(ctx, `DELETE FROM assigned_tests WHERE id=$1`, id)
+	if err != nil {
+		return err
+	}
+	if res.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func buildUserClauses(filters map[string]string) ([]string, []interface{}) {
+	clauses := make([]string, 0, len(filters))
+	args := make([]interface{}, 0, len(filters))
+	if v, ok := filters["id"]; ok {
+		if id, err := strconv.Atoi(v); err == nil {
+			args = append(args, id)
+			clauses = append(clauses, fmt.Sprintf("id = $%d", len(args)))
 		}
 	}
-	return res
+	if v, ok := filters["name"]; ok {
+		args = append(args, v)
+		clauses = append(clauses, fmt.Sprintf("LOWER(name) = LOWER($%d)", len(args)))
+	}
+	if v, ok := filters["surname"]; ok {
+		args = append(args, v)
+		clauses = append(clauses, fmt.Sprintf("LOWER(surname) = LOWER($%d)", len(args)))
+	}
+	if v, ok := filters["role"]; ok {
+		if role, err := strconv.Atoi(v); err == nil {
+			args = append(args, role)
+			clauses = append(clauses, fmt.Sprintf("role = $%d", len(args)))
+		}
+	}
+	return clauses, args
 }
 
-func (s *fileStore[T]) get(id int) (T, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	v, ok := s.items[id]
-	return v, ok
+func buildTestClauses(filters map[string]string) ([]string, []interface{}) {
+	clauses := make([]string, 0, len(filters))
+	args := make([]interface{}, 0, len(filters))
+	if v, ok := filters["id"]; ok {
+		if id, err := strconv.Atoi(v); err == nil {
+			args = append(args, id)
+			clauses = append(clauses, fmt.Sprintf("id = $%d", len(args)))
+		}
+	}
+	if v, ok := filters["name"]; ok {
+		args = append(args, v)
+		clauses = append(clauses, fmt.Sprintf("LOWER(name) = LOWER($%d)", len(args)))
+	}
+	if v, ok := filters["questionsCount"]; ok {
+		if cnt, err := strconv.Atoi(v); err == nil {
+			args = append(args, cnt)
+			clauses = append(clauses, fmt.Sprintf("questions_count = $%d", len(args)))
+		}
+	}
+	return clauses, args
 }
 
-func (s *fileStore[T]) delete(id int) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, ok := s.items[id]; !ok {
-		return false
+func buildAssignedClauses(filters map[string]string) ([]string, []interface{}) {
+	clauses := make([]string, 0, len(filters))
+	args := make([]interface{}, 0, len(filters))
+	if v, ok := filters["id"]; ok {
+		if id, err := strconv.Atoi(v); err == nil {
+			args = append(args, id)
+			clauses = append(clauses, fmt.Sprintf("id = $%d", len(args)))
+		}
 	}
-	delete(s.items, id)
-	_ = s.saveLocked()
-	return true
+	if v, ok := filters["assignedByDoctorId"]; ok {
+		if val, err := strconv.Atoi(v); err == nil {
+			args = append(args, val)
+			clauses = append(clauses, fmt.Sprintf("assigned_by_doctor_id = $%d", len(args)))
+		}
+	}
+	if v, ok := filters["assignedToPatientId"]; ok {
+		if val, err := strconv.Atoi(v); err == nil {
+			args = append(args, val)
+			clauses = append(clauses, fmt.Sprintf("assigned_to_patient_id = $%d", len(args)))
+		}
+	}
+	if v, ok := filters["testId"]; ok {
+		if val, err := strconv.Atoi(v); err == nil {
+			args = append(args, val)
+			clauses = append(clauses, fmt.Sprintf("test_id = $%d", len(args)))
+		}
+	}
+	return clauses, args
 }
 
-func (s *fileStore[T]) create(v T) (T, int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.lastID++
-	rv, err := setID(v, s.lastID)
-	if err != nil {
-		return v, 0, err
+func isForeignKeyViolation(err error) bool {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return pgErr.Code == "23503"
 	}
-	s.items[s.lastID] = rv
-	if err := s.saveLocked(); err != nil {
-		return rv, 0, err
-	}
-	return rv, s.lastID, nil
-}
-
-func (s *fileStore[T]) update(id int, v T) (T, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, ok := s.items[id]; !ok {
-		return v, fmt.Errorf("not found")
-	}
-	rv, err := setID(v, id)
-	if err != nil {
-		return v, err
-	}
-	s.items[id] = rv
-	if err := s.saveLocked(); err != nil {
-		return rv, err
-	}
-	return rv, nil
-}
-
-// Helpers using encoding/json to convert between struct and map[string]interface{}
-func toMap(v interface{}) (map[string]interface{}, error) {
-	b, err := json.Marshal(v)
-	if err != nil {
-		return nil, err
-	}
-	var m map[string]interface{}
-	if err := json.Unmarshal(b, &m); err != nil {
-		return nil, err
-	}
-	return m, nil
-}
-
-func setID[T any](v T, id int) (T, error) {
-	m, err := toMap(v)
-	if err != nil {
-		return v, err
-	}
-	m["id"] = id
-	b, err := json.Marshal(m)
-	if err != nil {
-		return v, err
-	}
-	var out T
-	if err := json.Unmarshal(b, &out); err != nil {
-		return v, err
-	}
-	return out, nil
-}
-
-func parseID(s string) (int, error) {
-	if s == "" {
-		return 0, errors.New("empty id")
-	}
-	return strconv.Atoi(s)
+	return false
 }

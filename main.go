@@ -9,23 +9,44 @@ import (
 	"os/signal"
 	"syscall"
 	"time"
+
+	"github.com/joho/godotenv"
 )
 
 func main() {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	if err := godotenv.Load(); err != nil {
+		log.Printf("godotenv: %v", err)
+	}
+
 	mux := http.NewServeMux()
-	mux.HandleFunc("/users/", handleUsers)
-	mux.HandleFunc("/users", handleUsers)
-	mux.HandleFunc("/tests/", handleTests)
-	mux.HandleFunc("/tests", handleTests)
-	mux.HandleFunc("/assigned/", handleAssigned)
-	mux.HandleFunc("/assigned", handleAssigned)
 
 	apiKey := os.Getenv("API_KEY")
 	if apiKey == "" {
-		apiKey = "secret"
+		log.Fatalf("API_KEY is not set")
 	}
 
-	// Wrap mux with middlewares: auth then logging (logging outer to capture auth failures as well)
+	dsn := os.Getenv("DATABASE_URL")
+	if dsn == "" {
+		log.Fatalf("DATABASE_URL is not set")
+	}
+
+	storage, err := NewStorage(ctx, dsn)
+	if err != nil {
+		log.Fatalf("failed to init storage: %v", err)
+	}
+	defer storage.Close()
+
+	handlers := NewHandler(storage)
+	mux.HandleFunc("/users/", handlers.Users)
+	mux.HandleFunc("/users", handlers.Users)
+	mux.HandleFunc("/tests/", handlers.Tests)
+	mux.HandleFunc("/tests", handlers.Tests)
+	mux.HandleFunc("/assigned/", handlers.Assigned)
+	mux.HandleFunc("/assigned", handlers.Assigned)
+
 	handler := LoggingMiddleware(AuthMiddleware(apiKey)(mux))
 
 	srv := &http.Server{
@@ -43,14 +64,13 @@ func main() {
 		}
 	}()
 
-	// Wait for interrupt signal to gracefully shutdown the server
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, os.Interrupt, syscall.SIGTERM)
 	<-quit
 	log.Println("shutting down server...")
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if err := srv.Shutdown(ctx); err != nil {
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer shutdownCancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Fatalf("server shutdown failed: %v", err)
 	}
 	log.Println("server stopped")
